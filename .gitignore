@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+*.idb
+*.i64
+.DS_Store
+Thumbs.db
