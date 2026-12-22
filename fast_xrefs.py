@@ -1,6 +1,6 @@
 import struct
 import time
-from array import array
+import traceback
 
 import ida_bytes
 import ida_ida
@@ -10,13 +10,6 @@ import ida_lines
 import ida_nalt
 import ida_segment
 import ida_ua
-
-try:
-    import numpy as np
-    HAS_NUMPY = True
-except ImportError:
-    HAS_NUMPY = False
-
 
 PLUGIN_NAME = "Fast Xref Scanner"
 PLUGIN_HOTKEY = "Ctrl-Alt-X"
@@ -89,174 +82,165 @@ def insn_hits_target(insn, target_ea):
     return False
 
 
-def find_rip_numpy(seg_bytes, seg_start, target_ea, k):
-    c_val = ((target_ea & 0xFFFFFFFF) - 4 - k) & 0xFFFFFFFF
-    buf = np.frombuffer(seg_bytes, dtype=np.uint8)
-    n = len(buf)
-    hits = []
-
-    for s in range(4):
-        count = (n - s) // 4
-        if count <= 0:
-            continue
-        v32 = buf[s : s + count * 4].view(np.uint32)
-        idx = (np.arange(count, dtype=np.uint64) * 4).astype(np.uint32)
-        rhs = (c_val - ((seg_start + s) & 0xFFFFFFFF)) & 0xFFFFFFFF
-        for m in np.where(((v32 + idx) & 0xFFFFFFFF) == rhs)[0]:
-            hits.append(s + int(m) * 4)
-
-    return hits
+BLOCK = 65536
+MAX_RESULTS = 50000
+_active = None
 
 
-def find_rip_pure(seg_bytes, seg_start, target_ea, k):
-    c_val = ((target_ea & 0xFFFFFFFF) - 4 - k) & 0xFFFFFFFF
-    n = len(seg_bytes)
-    mv = memoryview(seg_bytes)
-    hits = []
+def rip_candidates(data, start, target, length):
+    # Within 64 KiB the upper half of the signed displacement can
+    # take at most three values, including all trailing immediate sizes.
+    low = max(-0x80000000, target - (start + length - 1) - 8)
+    high = min(0x7fffffff, target - start - 4)
+    if low > high:
+        return
+    for upper in range(low >> 16, (high >> 16) + 1):
+        suffix = struct.pack("<h", upper)
+        pos = 2
+        checked = 0
+        while True:
+            pos = data.find(suffix, pos, length + 3)
+            if pos < 0:
+                break
+            off = pos - 2
+            disp = struct.unpack_from("<i", data, off)[0]
+            k = target - (start + off + 4 + disp)
+            if k in (0, 1, 4) and off + 4 + k <= len(data):
+                yield off, k
+            pos += 1
+            checked += 1
+            if checked % 1024 == 0:
+                yield None
 
-    for s in range(4):
-        end = s + ((n - s) // 4) * 4
-        if end <= s:
-            continue
-        arr = array("I")
-        arr.frombytes(mv[s:end])
-        rhs = (c_val - ((seg_start + s) & 0xFFFFFFFF)) & 0xFFFFFFFF
-        cur = 0
-        for val in arr:
-            if ((val + cur) & 0xFFFFFFFF) == rhs:
-                hits.append(s + cur)
-            cur += 4
 
-    return hits
+class Scan:
+    def __init__(self, target, base, original):
+        self.target = target
+        self.base = base
+        self.original = original
+        self.items = []
+        self.seen = set()
+        self.started = time.perf_counter()
+        self.updated = self.started
+        self.steps = self.scan()
+        self.timer = None
+        self.busy = False
+        self.progress = ""
 
+    def add(self, ea, label, name, detail):
+        key = ea, label
+        if key not in self.seen:
+            self.seen.add(key)
+            self.items.append(dict(ea=ea, rva=ea-self.base, type=label,
+                                   section=name, detail=detail))
 
-def scan_xrefs(target_ea):
-    t0 = time.time()
-    base = ida_nalt.get_imagebase()
-    og_base = get_og_imagebase(base)
-    target_rva = target_ea - base
-    x64 = is_64bit()
-
-    xrefs = []
-    va_count = 0
-    rva32_count = 0
-    code_count = 0
-
-    seg_qty = ida_segment.get_segm_qty()
-    if seg_qty == 0:
-        return [], {"elapsed": 0.0, "code": 0, "ptr": 0, "rva32": 0}
-
-    ptr_fmt = "<Q" if x64 else "<I"
-    ptr_size = 8 if x64 else 4
-    needle_va = struct.pack(ptr_fmt, target_ea)
-
-    og_va = None
-    needle_og = None
-    if og_base != base:
-        og_va = og_base + target_rva
-        if og_va >= 0:
-            needle_og = struct.pack(ptr_fmt, og_va)
-
-    needle_rva = struct.pack("<I", target_rva & 0xFFFFFFFF) if 0 <= target_rva <= 0xFFFFFFFF else None
-    rip_finder = find_rip_numpy if HAS_NUMPY else find_rip_pure
-
-    for i in range(seg_qty):
-        seg = ida_segment.getnseg(i)
-        if not seg or seg.size() <= 0:
-            continue
-
-        data = ida_bytes.get_bytes(seg.start_ea, seg.size())
-        if not data:
-            continue
-
-        seg_name = ida_segment.get_segm_name(seg) or "???"
-        is_exec = (seg.perm & ida_segment.SEGPERM_EXEC) != 0
-
-        for needle, label, va_val in (
-            (needle_va, f"DATA (PTR{ptr_size * 8})", target_ea),
-            (needle_og, f"DATA (PTR{ptr_size * 8} OG)", og_va),
-        ):
-            if needle is None:
+    def scan(self):
+        target = self.target
+        rva = target - self.base
+        width = 8 if is_64bit() else 4
+        patterns = []
+        for value, suffix in ((target, ""), (self.original + rva, " OG")):
+            if suffix and (self.original == self.base or not 0 <= value < 1 << (8 * width)):
                 continue
-            pos = 0
-            while True:
-                pos = data.find(needle, pos)
-                if pos == -1:
-                    break
-                ea = seg.start_ea + pos
-                xrefs.append({
-                    "ea": ea,
-                    "rva": ea - base,
-                    "type": label,
-                    "section": seg_name,
-                    "detail": f"Pointer -> {fmt_ea(va_val)}",
-                })
-                va_count += 1
-                pos += ptr_size
-
-        if x64 and needle_rva is not None and not is_exec:
-            pos = 0
-            while True:
-                pos = data.find(needle_rva, pos)
-                if pos == -1:
-                    break
-                ea = seg.start_ea + pos
-                xrefs.append({
-                    "ea": ea,
-                    "rva": ea - base,
-                    "type": "DATA (RVA32)",
-                    "section": seg_name,
-                    "detail": f"RVA -> 0x{target_rva:08X}",
-                })
-                rva32_count += 1
-                pos += 4
-
-        if is_exec and len(data) >= 16:
-            insn = ida_ua.insn_t()
-            for k in (0, 1, 4):
-                for disp_off in rip_finder(data, seg.start_ea, target_ea, k):
-                    if disp_off < 1 or disp_off + 4 + k > len(data):
+            patterns.append((value.to_bytes(width, "little"), f"DATA (PTR{width*8}{suffix})",
+                             f"Pointer -> {fmt_ea(value)}"))
+        insn = ida_ua.insn_t()
+        count = ida_segment.get_segm_qty()
+        for i in range(count):
+            seg = ida_segment.getnseg(i)
+            if not seg or seg.size() <= 0:
+                continue
+            first, end = seg.start_ea, seg.start_ea + seg.size()
+            name = ida_segment.get_segm_name(seg) or "???"
+            executable = bool(seg.perm & ida_segment.SEGPERM_EXEC)
+            needles = patterns.copy()
+            if width == 8 and not executable and 0 <= rva <= 0xffffffff:
+                needles.append((struct.pack("<I", rva), "DATA (RVA32)", f"RVA -> 0x{rva:08X}"))
+            next_pos = [first] * len(needles)
+            for start in range(first, end, BLOCK):
+                self.progress = f"Segment {i+1}/{count} {name}  {(start-first)*100//(end-first)}%"
+                yield
+                length = min(BLOCK, end-start)
+                # Own starts in this block only. Read ahead for 8-byte fields.
+                data = ida_bytes.get_bytes(start, min(length + 7, end-start))
+                if not data:
+                    continue
+                for j, (needle, label, detail) in enumerate(needles):
+                    pos = max(0, next_pos[j] - start)
+                    while True:
+                        pos = data.find(needle, pos)
+                        if pos < 0 or pos >= length:
+                            break
+                        self.add(start + pos, label, name, detail)
+                        pos += len(needle)
+                        next_pos[j] = start + pos
+                        yield
+                if not executable or end-first < 16:
+                    continue
+                for candidate in rip_candidates(data, start, target, length):
+                    yield
+                    if candidate is None:
                         continue
-                    disp_ea = seg.start_ea + disp_off
-                    disp = struct.unpack_from("<i", data, disp_off)[0]
-                    if disp_ea + 4 + k + disp != target_ea:
-                        continue
+                    off, k = candidate
+                    disp_ea = start + off
+                    # Longest matching instruction wins, even across a block boundary.
+                    for back in range(min(15, disp_ea-first), 0, -1):
+                        ea = disp_ea - back
+                        if ida_ua.decode_insn(insn, ea) == back + 4 + k and insn_hits_target(insn, target):
+                            mnem = insn.get_canon_mnem() or "INSN"
+                            self.add(ea, f"CODE ({mnem.upper()})", name, get_disasm_line(ea, insn))
+                            break
 
-                    matches = []
-                    for back in range(min(15, disp_off), 0, -1):
-                        cand_ea = disp_ea - back
-                        size = ida_ua.decode_insn(insn, cand_ea)
-                        if size > 0 and cand_ea + size == disp_ea + 4 + k:
-                            if insn_hits_target(insn, target_ea):
-                                matches.append((size, cand_ea, insn.get_canon_mnem()))
+    def close(self):
+        global _active
+        _active = None
+        self.steps.close()
+        ida_kernwin.hide_wait_box()
 
-                    if matches:
-                        _, best_ea, mnem = max(matches, key=lambda x: x[0])
-                        ida_ua.decode_insn(insn, best_ea)
-                        xrefs.append({
-                            "ea": best_ea,
-                            "rva": best_ea - base,
-                            "type": f"CODE ({(mnem or 'INSN').upper()})",
-                            "section": seg_name,
-                            "detail": get_disasm_line(best_ea, insn),
-                        })
-                        code_count += 1
+    def tick(self):
+        if self.busy:
+            return 1
+        self.busy = True
+        try:
+            if ida_kernwin.user_cancelled() or ida_nalt.get_imagebase() != self.base:
+                self.close()
+                ida_kernwin.msg("[FastXrefs] Scan cancelled.\n")
+                return -1
+            deadline = time.perf_counter() + 0.012
+            while time.perf_counter() < deadline:
+                limited = len(self.items) >= MAX_RESULTS
+                if limited or next(self.steps, False) is False:
+                    self.close()
+                    self.finish(limited)
+                    return -1
+            now = time.perf_counter()
+            if now - self.updated >= 0.15:
+                self.updated = now
+                ida_kernwin.replace_wait_box(f"Scanning {fmt_ea(self.target)}...\n{self.progress} | {len(self.items)} matches")
+            return 1
+        except Exception:
+            if _active is self:
+                self.close()
+            ida_kernwin.msg(traceback.format_exc())
+            return -1
+        finally:
+            self.busy = False
 
-    seen = set()
-    unique = []
-    for x in xrefs:
-        key = (x["ea"], x["type"])
-        if key not in seen:
-            seen.add(key)
-            unique.append(x)
-
-    unique.sort(key=lambda x: x["ea"])
-    return unique, {
-        "elapsed": time.time() - t0,
-        "code": code_count,
-        "ptr": va_count,
-        "rva32": rva32_count,
-    }
+    def finish(self, limited):
+        self.items.sort(key=lambda x: x["ea"])
+        title = f"Fast Xrefs -> {fmt_ea(self.target)} (RVA 0x{self.target-self.base:08X})"
+        if limited:
+            title += " [partial]"
+            ida_kernwin.warning(f"Scan stopped at {MAX_RESULTS:,} matches. Results may be incomplete.")
+        code = sum(x["type"].startswith("CODE") for x in self.items)
+        rvas = sum(x["type"] == "DATA (RVA32)" for x in self.items)
+        total = len(self.items)
+        ida_kernwin.msg(f"[FastXrefs] {time.perf_counter()-self.started:.2f}s | Total: {total} "
+                        f"(Code: {code}, Ptr: {total-code-rvas}, RVA32: {rvas})\n")
+        if self.items:
+            XrefChooser(title, self.items).Show()
+        else:
+            ida_kernwin.info(f"No xrefs found for {fmt_ea(self.target)}.")
 
 
 class XrefChooser(ida_kernwin.Choose):
@@ -316,6 +300,9 @@ def parse_target(raw, base, og_base):
 
 
 def run_scan(default_ea=None):
+    global _active
+    if _active is not None:
+        return
     base = ida_nalt.get_imagebase()
     og_base = get_og_imagebase(base)
     if default_ea is None or default_ea == ida_idaapi.BADADDR:
@@ -339,26 +326,18 @@ def run_scan(default_ea=None):
     if target_ea is None:
         return
 
-    rva = target_ea - base
-    backend = "NumPy" if HAS_NUMPY else "Pure Python"
-    ida_kernwin.msg(f"\n[FastXrefs] Scanning {fmt_ea(target_ea)} (RVA 0x{rva:08X}) [{backend}]...\n")
-    ida_kernwin.show_wait_box(f"Scanning xrefs to {fmt_ea(target_ea)}...")
-
-    try:
-        results, stats = scan_xrefs(target_ea)
-    finally:
-        ida_kernwin.hide_wait_box()
-
-    ida_kernwin.msg(
-        f"[FastXrefs] {stats['elapsed']:.2f}s | Total: {len(results)} "
-        f"(Code: {stats['code']}, Ptr: {stats['ptr']}, RVA32: {stats['rva32']})\n"
-    )
-
-    if not results:
-        ida_kernwin.info(f"No xrefs found for {fmt_ea(target_ea)} (RVA 0x{rva:08X}).")
+    if not 0 <= target_ea < 1 << (64 if is_64bit() else 32):
+        ida_kernwin.warning("Address out of range.")
         return
-
-    XrefChooser(f"Fast Xrefs -> {fmt_ea(target_ea)} (RVA 0x{rva:08X})", results).Show()
+    _active = Scan(target_ea, base, og_base)
+    ida_kernwin.show_wait_box(f"Scanning xrefs to {fmt_ea(target_ea)}...")
+    try:
+        _active.timer = ida_kernwin.register_timer(1, _active.tick)
+        if _active.timer is None:
+            raise RuntimeError("Could not register scan timer")
+    except Exception:
+        _active.close()
+        raise
 
 
 class ScanAction(ida_kernwin.action_handler_t):
@@ -411,6 +390,9 @@ class FastXrefsPlugin(ida_idaapi.plugin_t):
         run_scan()
 
     def term(self):
+        if _active is not None:
+            ida_kernwin.unregister_timer(_active.timer)
+            _active.close()
         if self._hooks:
             self._hooks.unhook()
             self._hooks = None
