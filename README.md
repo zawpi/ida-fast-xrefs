@@ -33,4 +33,6 @@ Copy `fast_xrefs.py` into your IDA `plugins` directory:
 3. Enter a target **EA**, **Original PE VA**, or **RVA** (defaults to the current cursor address).
 4. Double-click any result in the **Fast Xrefs** window to jump to it.
 
+**Func size (B)** shows the size in hexadecimal bytes of the function containing the reference, including all its chunks. A dash means IDA has no function defined at that address. Sizes are calculated on demand and cached for the lifetime of the results window. Run a new scan after changing function boundaries.
+
 The scanner stops at 50,000 unique matches. If it reaches this limit, IDA shows a warning and marks the results as `[partial]`.

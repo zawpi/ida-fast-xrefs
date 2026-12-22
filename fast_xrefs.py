@@ -3,6 +3,7 @@ import time
 import traceback
 
 import ida_bytes
+import ida_funcs
 import ida_ida
 import ida_idaapi
 import ida_kernwin
@@ -252,11 +253,27 @@ class XrefChooser(ida_kernwin.Choose):
                 ["RVA", 12 | ida_kernwin.Choose.CHCOL_HEX],
                 ["Type", 16 | ida_kernwin.Choose.CHCOL_PLAIN],
                 ["Segment", 10 | ida_kernwin.Choose.CHCOL_PLAIN],
+                ["Func size (B)", 14 | ida_kernwin.Choose.CHCOL_HEX],
                 ["Instruction / Details", 45 | ida_kernwin.Choose.CHCOL_PLAIN],
             ],
             flags=ida_kernwin.Choose.CH_RESTORE,
         )
         self.items = items
+        self._size_by_ea = {}
+        self._size_by_func = {}
+
+    def _function_size(self, ea):
+        # Resolve only rows requested by IDA. Never retain database pointers.
+        if ea not in self._size_by_ea:
+            func = ida_funcs.get_func(ea)
+            size = "-"
+            if func is not None:
+                start = func.start_ea
+                if start not in self._size_by_func:
+                    self._size_by_func[start] = f"0x{ida_funcs.calc_func_size(func):X}"
+                size = self._size_by_func[start]
+            self._size_by_ea[ea] = size
+        return self._size_by_ea[ea]
 
     def OnGetSize(self):
         return len(self.items)
@@ -264,7 +281,8 @@ class XrefChooser(ida_kernwin.Choose):
     def OnGetLine(self, n):
         x = self.items[n]
         rva_str = f"0x{x['rva']:08X}" if x["rva"] >= 0 else f"-0x{-x['rva']:08X}"
-        return [fmt_ea(x["ea"]), rva_str, x["type"], x["section"], x["detail"]]
+        return [fmt_ea(x["ea"]), rva_str, x["type"], x["section"],
+                self._function_size(x["ea"]), x["detail"]]
 
     def OnSelectLine(self, n):
         if 0 <= n < len(self.items):
